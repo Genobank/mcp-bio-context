@@ -54,9 +54,9 @@ Add to `~/.claude.json`:
 
 ## How the host LLM uses it
 
-1. **Discover** the twin: `bio_discover({caseId: "EXAMPLE-0001"})` → gets narrativeUrl + manifestUrl. The narrative is plain text, safe to load.
+1. **Discover** the twin: `bio_discover({caseId: "AB12-000001"})` → gets narrativeUrl + manifestUrl. The narrative is plain text, safe to load.
 2. **Authenticate** the user: `bio_authenticate({user_signature: "0x…"})`. The sig comes from the user's wallet (MetaMask, BioWallet, Rabby). The MCP server keeps it in memory only.
-3. **Load** the manifest: `bio_load_manifest({case_id: "EXAMPLE-0001"})` — EIP-712 signature, deadline, Merkle proofs, and all four content hashes are verified before the manifest is cached. Returns the allow/deny skill list.
+3. **Load** the manifest: `bio_load_manifest({case_id: "AB12-000001"})` — EIP-712 signature, deadline, Merkle proofs, and all four content hashes are verified before the manifest is cached. Returns the allow/deny skill list.
 4. **Resolve** any BioCID the LLM wants to use: `bio_resolve({biocid, purpose: "oncology_panel"})`. Response is one of:
    - `authorized` → presigned URL + TTL (LLM then calls `bio_stream_chunk` or `bio_run_skill`)
    - `payment_required` → x402 price + contract (LLM calls `bio_pay_x402` to prepare the tx, surfaces to human for signing)
@@ -70,6 +70,16 @@ Add to `~/.claude.json`:
 - **No raw files to the model.** Large files (BAMs, FASTQs) must be processed via `bio_run_skill`. The skill returns structured output, not bytes.
 - **No manifest spoofing.** Every `.bionft` is EIP-712 signed by the patient wallet + verified at `bio_load_manifest` time. A tampered skills list or asset list will fail verification.
 - **Real-time revocation.** Cache TTLs (60s authorized, 5s revoked) mean a patient revoking consent on-chain propagates to the MCP server within seconds.
+
+## Security
+
+- **No shell, no eval, no child processes.** The server never executes model-supplied text; it makes HTTPS requests to the configured BioRouter and verifies signatures locally.
+- **Inputs are validated at the edge.** MCP does not enforce a tool's inputSchema at runtime, so every value is checked in the handler: case IDs, wallets, `biocid://` identifiers, skill and purpose names (bare identifiers only), `args` (JSON object, 64 KB, depth 6, no `__proto__`/`constructor`/`prototype` keys), session TTL, and payment fields.
+- **`manifest_url` is pinned to the configured BioRouter host** (https only, no credentials, no redirects). To allow another host an operator sets `BIO_MANIFEST_HOSTS=host1,host2`. Fetch errors are generic so a prompt-injected agent cannot probe your network.
+- **`bio_run_skill` fails closed.** A skill runs only when a verified, patient-signed manifest covering that BioCID is loaded and lists the skill in `skillsAllow`; an empty list permits nothing.
+- **No key on disk by default.** If you opt in to signed workspace turns with `BIOFS_SIGN=1`, a throwaway agent signing key is created at `~/.biofs/agents/` (mode 600). It is never your wallet's key.
+- Dependencies are kept at zero known vulnerabilities (`npm audit --omit=dev`), and releases are published from GitHub Actions with npm provenance.
+- Report a vulnerability to daniel@genobank.io.
 
 ## Known limits
 

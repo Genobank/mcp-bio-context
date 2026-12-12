@@ -175,6 +175,73 @@ function toolResult(payload: any): string {
   return JSON.stringify(stripStoragePayload(payload));
 }
 
+// ── Input validation (defense in depth) ──────────────────────────────────────
+// MCP does not enforce a tool's inputSchema at runtime, so every value a model
+// supplies is validated here before it reaches a URL or the BioOS job payload.
+// The BioRouter/BioOS server must validate too; these checks stop hostile values
+// (shell metacharacters, whitespace-delimited instructions, prototype-pollution
+// keys, oversized payloads) at the edge and keep the job `prompt` a bare identifier.
+const CASE_ID_RE = /^[A-Z]{2}\d{2}-\d{6}$/;
+const WALLET_RE = /^0x[a-fA-F0-9]{40}$/;
+const SKILL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const BIOCID_RE = /^biocid:\/\/[A-Za-z0-9._~:@\/%+=,-]{1,512}$/;
+const BYTES32_RE = /^0x[a-fA-F0-9]{64}$/;
+const MANIFEST_CID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ARGS_BYTES = 64 * 1024;
+const MAX_ARGS_DEPTH = 6;
+
+function checkSkillArgs(v: any, depth = 0): string | null {
+  if (depth > MAX_ARGS_DEPTH) return 'args nested too deeply';
+  if (v === null || typeof v !== 'object') return null;
+  if (!Array.isArray(v)) {
+    for (const k of Object.keys(v)) {
+      if (FORBIDDEN_KEYS.has(k)) return `args contains forbidden key "${k}"`;
+    }
+  }
+  for (const x of Array.isArray(v) ? v : Object.values(v)) {
+    const e = checkSkillArgs(x, depth + 1);
+    if (e) return e;
+  }
+  return null;
+}
+
+// A manifest_url the model supplies must stay on the configured BioRouter origin
+// (or a host the operator allow-lists in BIO_MANIFEST_HOSTS). Otherwise a
+// prompt-injected agent could use this process to probe the researcher's localhost
+// and internal network (SSRF), or pull a self-signed manifest from an attacker host
+// and have it reported as "verified".
+function manifestUrlError(raw: string): string | null {
+  let u: URL;
+  try { u = new URL(raw); } catch { return 'manifest_url is not a valid URL'; }
+  const routerHost = new URL(BIOROUTER_URL).host.toLowerCase();
+  const routerIsHttp = BIOROUTER_URL.startsWith('http://');
+  const okProto = u.protocol === 'https:' || (u.protocol === 'http:' && routerIsHttp && u.host.toLowerCase() === routerHost);
+  if (!okProto) return 'manifest_url must use https';
+  if (u.username || u.password) return 'manifest_url must not contain credentials';
+  const allowed = new Set<string>([routerHost]);
+  for (const h of (process.env.BIO_MANIFEST_HOSTS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean)) allowed.add(h);
+  if (!allowed.has(u.host.toLowerCase())) {
+    return `manifest_url host "${u.host}" is not the configured BioRouter (${routerHost}); the operator can allow another with BIO_MANIFEST_HOSTS`;
+  }
+  return null;
+}
+
+// Reject malformed manifests before any property is read (a hostile or buggy
+// server must produce a clear error, never a crash or a half-trusted object).
+function manifestShapeError(m: any): string | null {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return 'manifest is not a JSON object';
+  const msg = m.message;
+  if (!msg || typeof msg !== 'object') return 'manifest.message is missing';
+  if (!Number.isFinite(Number(msg.deadline))) return 'manifest.message.deadline is missing';
+  if (!msg.consent || typeof msg.consent !== 'object') return 'manifest.message.consent is missing';
+  if (typeof msg.owner !== 'string' || !WALLET_RE.test(msg.owner)) return 'manifest.message.owner is not a wallet address';
+  for (const k of ['skillsAllow', 'skillsDeny', 'deniedPurposes', 'assets']) {
+    if (m[k] !== undefined && !Array.isArray(m[k])) return `manifest.${k} must be an array`;
+  }
+  return null;
+}
+
 async function biorouter(path: string, method: 'GET' | 'POST', body?: any) {
   try {
     const res = await axios({
@@ -553,6 +620,12 @@ async function handle_bio_discover(args: any): Promise<string> {
   if (!caseId && !wallet) {
     return toolError('Must provide at least caseId or wallet');
   }
+  if (caseId !== undefined && !CASE_ID_RE.test(String(caseId))) {
+    return toolError('caseId must look like AB12-123456');
+  }
+  if (wallet !== undefined && !WALLET_RE.test(String(wallet))) {
+    return toolError('wallet must be a 0x address (42 characters)');
+  }
 
   const qs = new URLSearchParams();
   if (caseId) qs.set('case_id', caseId);
@@ -580,13 +653,17 @@ async function handle_bio_discover(args: any): Promise<string> {
     );
   }
 
+  if (!WALLET_RE.test(String(msg.owner))) {
+    return toolError('BioRouter returned a manifest whose owner is not a wallet address; refusing to continue');
+  }
+
   const narrativeUrl = caseId
-    ? `${GENOCLAW_URL}/cancer-map/${msg.owner}/${caseId.toLowerCase()}.bio.md`
+    ? `${GENOCLAW_URL}/cancer-map/${msg.owner}/${encodeURIComponent(String(caseId).toLowerCase())}.bio.md`
     : `${GENOCLAW_URL}/cancer-map/${wallet}/`;
 
   let narrativeText = '';
   try {
-    const n = await axios.get(narrativeUrl, { timeout: 10000 });
+    const n = await axios.get(narrativeUrl, { timeout: 10000, maxContentLength: 256 * 1024 });
     if (typeof n.data === 'string' && n.data.length < 32000) {
       narrativeText = n.data;
     }
@@ -607,6 +684,9 @@ async function handle_bio_discover(args: any): Promise<string> {
 
 async function handle_bio_authenticate(args: any): Promise<string> {
   const { user_signature, ttl_seconds = 3600 } = args;
+  if (!Number.isInteger(ttl_seconds) || ttl_seconds < 60 || ttl_seconds > 86400) {
+    return toolError('ttl_seconds must be an integer between 60 and 86400');
+  }
 
   // Recover wallet from signature (locally — no RPC)
   let wallet: string;
@@ -640,14 +720,28 @@ async function handle_bio_load_manifest(args: any): Promise<string> {
       ? `${BIOROUTER_URL}/api_biorouter/manifest?case_id=${encodeURIComponent(case_id)}`
       : null);
   if (!url) return toolError('Provide case_id or manifest_url');
+  if (manifest_url) {
+    const bad = manifestUrlError(String(manifest_url));
+    if (bad) return toolError(bad);
+  }
 
   let manifest: any;
   try {
-    const { data } = await axios.get(url, { timeout: 20000 });
+    // No redirects (they could leave the allow-listed host), bounded size, 2xx only.
+    const { data } = await axios.get(url, {
+      timeout: 20000,
+      maxRedirects: 0,
+      maxContentLength: 1_000_000,
+      validateStatus: (st: number) => st >= 200 && st < 300
+    });
     manifest = data;
   } catch (e: any) {
-    return toolError(`Fetch failed: ${e.message}`);
+    // Deliberately generic: a raw network error text would let an injected agent
+    // distinguish "port closed" from "host unreachable" (a probing oracle).
+    return toolError('Manifest fetch failed', { reason: e && e.response ? `HTTP ${e.response.status}` : 'network error' });
   }
+  const shapeErr = manifestShapeError(manifest);
+  if (shapeErr) return toolError(`Manifest rejected: ${shapeErr}`);
 
   const errors: string[] = [];
   const now = Math.floor(Date.now() / 1000);
@@ -695,6 +789,9 @@ async function handle_bio_load_manifest(args: any): Promise<string> {
   return toolResult({
     verified,
     verifyErrors: errors,
+    trust:
+      '"verified" means the EIP-712 signature matches manifest.owner and the skill/purpose hashes match. ' +
+      'It does not by itself prove that owner is the legitimate owner of the dataset; treat the result of bio_resolve (BioRouter) as the authority on ownership and consent.',
     caseId: manifest.message.caseId,
     owner: manifest.message.owner,
     recovered,
@@ -720,6 +817,9 @@ async function handle_bio_load_manifest(args: any): Promise<string> {
 async function handle_bio_resolve(args: any): Promise<string> {
   const s = requireSession();
   const { biocid, purpose, manifest_cid } = args;
+  if (!BIOCID_RE.test(String(biocid))) return toolError('biocid must be a biocid:// identifier');
+  if (!SKILL_RE.test(String(purpose))) return toolError('purpose must be an identifier (letters, digits, . _ -; max 64)');
+  if (manifest_cid !== undefined && !MANIFEST_CID_RE.test(String(manifest_cid))) return toolError('manifest_cid has an invalid format');
 
   // Enforce manifest skillsAllow if we have the manifest cached
   for (const m of s.manifests.values()) {
@@ -797,20 +897,35 @@ async function handle_bio_run_skill(args: any): Promise<string> {
   const s = requireSession();
   const { skill, biocid, args: skillArgs = {} } = args;
 
-  // Enforce allowlist from cached manifest
+  // Validate before anything is sent. `skill` and `biocid` are interpolated into the
+  // BioOS job prompt, so they must be bare identifiers (no spaces, quotes, or shell/
+  // instruction text); `args` is forwarded as JSON metadata, so it is size/depth bounded
+  // and must not carry prototype-pollution keys.
+  if (!SKILL_RE.test(String(skill))) return toolError('skill must be an identifier (letters, digits, . _ -; max 64)');
+  if (!BIOCID_RE.test(String(biocid))) return toolError('biocid must be a biocid:// identifier');
+  if (skillArgs === null || typeof skillArgs !== 'object' || Array.isArray(skillArgs)) return toolError('args must be a JSON object');
+  const argBytes = Buffer.byteLength(JSON.stringify(skillArgs));
+  if (argBytes > MAX_ARGS_BYTES) return toolError(`args too large (${argBytes} bytes; max ${MAX_ARGS_BYTES})`);
+  const argErr = checkSkillArgs(skillArgs);
+  if (argErr) return toolError(argErr);
+
+  // Enforce the allow-list from a VERIFIED, cached manifest. Fail CLOSED: a skill runs only
+  // when a patient-signed manifest covering this biocid is loaded, lists the skill in
+  // skillsAllow, and does not list it in skillsDeny. (An empty skillsAllow permits nothing.)
+  let covered = false;
   let denied = false;
   for (const m of s.manifests.values()) {
     if (m.assets?.some((a: any) => a.biocid === biocid)) {
+      covered = true;
       if (m.skillsDeny?.includes(skill)) denied = true;
-      if (
-        m.skillsAllow &&
-        m.skillsAllow.length > 0 &&
-        !m.skillsAllow.includes(skill)
-      ) {
-        denied = true;
-      }
+      if (!Array.isArray(m.skillsAllow) || !m.skillsAllow.includes(skill)) denied = true;
       break;
     }
+  }
+  if (!covered) {
+    return toolError(
+      'No verified manifest covers this biocid. Call bio_load_manifest for its case first; skills only run against a verified, patient-signed manifest.'
+    );
   }
   if (denied) return toolError(`skill "${skill}" not permitted by manifest`);
 
@@ -833,13 +948,13 @@ async function handle_bio_run_skill(args: any): Promise<string> {
   for (let i = 0; i < 120; i++) {
     await new Promise(r => setTimeout(r, 5000));
     const { data: stat } = await biorouter(
-      `/api_bioos/job_status?user_signature=${encodeURIComponent(s.signature)}&job_id=${jobId}`,
+      `/api_bioos/job_status?user_signature=${encodeURIComponent(s.signature)}&job_id=${encodeURIComponent(String(jobId))}`,
       'GET'
     );
     const st = stat.status_details?.data?.status;
     if (st === 'completed') {
       const { data: res } = await biorouter(
-        `/api_bioos/job_results?user_signature=${encodeURIComponent(s.signature)}&job_id=${jobId}`,
+        `/api_bioos/job_results?user_signature=${encodeURIComponent(s.signature)}&job_id=${encodeURIComponent(String(jobId))}`,
         'GET'
       );
       return toolResult({
@@ -857,6 +972,8 @@ async function handle_bio_run_skill(args: any): Promise<string> {
 
 async function handle_bio_pay_x402(args: any): Promise<string> {
   const { biocid_hash, price_wei } = args;
+  if (!BYTES32_RE.test(String(biocid_hash))) return toolError('biocid_hash must be a 32-byte 0x hash');
+  if (!/^\d{1,30}$/.test(String(price_wei))) return toolError('price_wei must be a non-negative integer string (wei)');
 
   // Encode pay(bytes32)
   const iface = new ethers.Interface(['function pay(bytes32 biocidHash)']);
