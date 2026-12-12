@@ -79,4 +79,6 @@ Add to `~/.claude.json`:
 
 ## License
 
-MIT — GenoBank.io 2026
+PolyForm Noncommercial License 1.0.0 — Copyright (C) 2020-2026 GenoBank.io, Inc.
+
+Source-available for noncommercial use only. Commercial use requires a license from GenoBank.io. Contact daniel@genobank.io. Powered by GenoBank.io.
