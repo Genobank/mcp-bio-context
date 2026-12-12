@@ -37,6 +37,7 @@ async function call(method: 'GET' | 'POST', path: string, body?: any): Promise<W
       url: `${BIOFS_NODE_BASE}${path}`,
       data: body,
       timeout: 60000,
+      maxRedirects: 0,
       validateStatus: () => true,
     });
     return { status: res.status, data: res.data };

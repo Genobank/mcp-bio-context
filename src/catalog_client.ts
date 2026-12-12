@@ -259,6 +259,10 @@ const skillCache = new Map<string, SkillDoc>();
 export function getSkillDoc(skill: string): SkillDoc {
   const cached = skillCache.get(skill);
   if (cached) return cached;
+  // A remote catalog can name a skill; it must be a bare identifier so it cannot walk out of SKILLS_DIR.
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(skill))) {
+    return { uri: 'invalid-skill-name', text: null, hash: null, missing: true };
+  }
   const p = path.join(SKILLS_DIR, `${skill}.SKILL.md`);
   let doc: SkillDoc;
   try {
@@ -340,6 +344,7 @@ export async function fetchRemoteCatalog(): Promise<{
   try {
     const res = await axios.get(`${BIOFS_NODE_BASE}/catalog`, {
       timeout: 8000,
+      maxRedirects: 0,
       validateStatus: () => true
     });
     if (res.status !== 200 || !res.data) {
@@ -373,6 +378,7 @@ export async function checkSchemaVersion(): Promise<SchemaState> {
   try {
     const res = await axios.get(`${BIOFS_NODE_BASE}/catalog/version`, {
       timeout: 5000,
+      maxRedirects: 0,
       validateStatus: () => true
     });
     if (res.status !== 200) return 'unknown';

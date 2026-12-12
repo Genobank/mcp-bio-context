@@ -27,6 +27,7 @@ import { ethers } from 'ethers';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { getIdentity, signTurn } from './identity.js';
 import { wsClient } from './workspace.js';
 import { handleBioInvoke, schemaHeartbeat, resolveSameOriginEndpoint } from './skill_gate.js';
@@ -242,6 +243,55 @@ function manifestShapeError(m: any): string | null {
   return null;
 }
 
+// ── Manifest cryptography (what the patient's signature actually commits to) ────────────
+const sha256 = (b: Buffer | string): Buffer => createHash('sha256').update(b).digest();
+const ZERO_ROOT = '0x' + '0'.repeat(64);
+const MAX_MANIFEST_ASSETS = 100;
+const MAX_PROOF_DEPTH = 10;
+
+// Leaf = sha256 of the canonical JSON of the asset (same field order as the signer, biofs-cli manifest.ts).
+function assetLeafHash(a: any): string {
+  return sha256(JSON.stringify({
+    biocid: a.biocid,
+    contentHash: a.contentHash,
+    fileType: a.fileType,
+    labPermittee: a.labPermittee,
+    sizeBytes: a.sizeBytes,
+    streamOnly: a.streamOnly
+  })).toString('hex');
+}
+
+// Membership proof against the signed assetsRoot. The reference builder pairs nodes by position but a
+// proof carries no left/right bit, so both orders are tried at each level (bounded depth, hash-only).
+function merkleProofValid(asset: any, proof: any, root: string): boolean {
+  if (!Array.isArray(proof) || proof.length > MAX_PROOF_DEPTH) return false;
+  const sibs = proof.map((x: any) => String(x).replace(/^0x/, '').toLowerCase());
+  if (sibs.some((x: string) => !/^[0-9a-f]{64}$/.test(x))) return false;
+  const want = String(root).replace(/^0x/, '').toLowerCase();
+  const walk = (h: string, i: number): boolean => {
+    if (i === sibs.length) return h === want;
+    const a = sha256(Buffer.concat([Buffer.from(h, 'hex'), Buffer.from(sibs[i], 'hex')])).toString('hex');
+    if (walk(a, i + 1)) return true;
+    const b = sha256(Buffer.concat([Buffer.from(sibs[i], 'hex'), Buffer.from(h, 'hex')])).toString('hex');
+    return walk(b, i + 1);
+  };
+  return walk(assetLeafHash(asset), 0);
+}
+
+// ── Workspace tools: the biofs-node workspace backend has no authentication, so they are opt-in ──
+const WORKSPACE_ENABLED = process.env.BIOFS_WORKSPACE === '1';
+const WS_CASE_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const WS_RES_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}$/;
+function wsGate(args: any): string | null {
+  if (!WORKSPACE_ENABLED) {
+    return toolError('Workspace tools are disabled: the workspace backend has no authentication yet. Set BIOFS_WORKSPACE=1 to opt in, for public or test cases only.');
+  }
+  if (args.case_id !== undefined && !WS_CASE_RE.test(String(args.case_id))) return toolError('case_id has an invalid format');
+  if (args.resource !== undefined && !WS_RES_RE.test(String(args.resource))) return toolError('resource has an invalid format');
+  if (Buffer.byteLength(JSON.stringify(args)) > 128 * 1024) return toolError('arguments too large (max 128 KB)');
+  return null;
+}
+
 async function biorouter(path: string, method: 'GET' | 'POST', body?: any) {
   try {
     const res = await axios({
@@ -249,6 +299,7 @@ async function biorouter(path: string, method: 'GET' | 'POST', body?: any) {
       url: `${BIOROUTER_URL}${path}`,
       data: body,
       timeout: 30000,
+      maxRedirects: 0,
       validateStatus: () => true // let us see 4xx bodies
     });
     return { status: res.status, data: res.data };
@@ -305,7 +356,7 @@ const TOOLS = [
   {
     name: 'bio_load_manifest',
     description:
-      'Fetch and FULLY VERIFY a .bionft manifest: EIP-712 signature, deadline, hashes, Merkle proofs. ' +
+      'Fetch and verify a .bionft manifest: EIP-712 signature against the pinned domain, deadline, consent expiry, skill/purpose hashes, asset Merkle proofs, and the narrative hash when the manifest carries the text. ' +
       'Returns the verified manifest plus a skills registry the LLM can use. NEVER returns raw bytes.',
     inputSchema: {
       type: 'object',
@@ -663,7 +714,7 @@ async function handle_bio_discover(args: any): Promise<string> {
 
   let narrativeText = '';
   try {
-    const n = await axios.get(narrativeUrl, { timeout: 10000, maxContentLength: 256 * 1024 });
+    const n = await axios.get(narrativeUrl, { timeout: 10000, maxRedirects: 0, maxContentLength: 256 * 1024 });
     if (typeof n.data === 'string' && n.data.length < 32000) {
       narrativeText = n.data;
     }
@@ -758,12 +809,62 @@ async function handle_bio_load_manifest(args: any): Promise<string> {
   if (dp !== manifest.message.consent.deniedPurposesHash)
     errors.push('deniedPurposes hash mismatch');
 
+  // Consent window.
+  const consentExp = Number(manifest.message.consent.expiresAt);
+  if (consentExp > 0 && consentExp < now) errors.push('consent expired');
+
+  // Domain: always verify against the PINNED BioContext domain, never one the manifest supplies.
+  if (manifest.domain && typeof manifest.domain === 'object') {
+    const d = manifest.domain;
+    if (
+      d.name !== EIP712_DOMAIN.name ||
+      d.version !== EIP712_DOMAIN.version ||
+      Number(d.chainId) !== Number(EIP712_DOMAIN.chainId) ||
+      String(d.verifyingContract).toLowerCase() !== String(EIP712_DOMAIN.verifyingContract).toLowerCase()
+    ) {
+      errors.push('manifest.domain differs from the pinned BioContext domain');
+    }
+  }
+
+  // Assets: each one must prove membership in the signed assetsRoot (otherwise the asset list is unsigned).
+  const manifestAssets: any[] = Array.isArray(manifest.assets) ? manifest.assets : [];
+  let merkleState = 'n/a (manifest lists no assets)';
+  if (manifestAssets.length > MAX_MANIFEST_ASSETS) {
+    errors.push(`manifest lists ${manifestAssets.length} assets (max ${MAX_MANIFEST_ASSETS})`);
+    merkleState = 'failed';
+  } else if (manifestAssets.length === 0) {
+    if (String(manifest.message.assetsRoot).toLowerCase() !== ZERO_ROOT) {
+      errors.push('assetsRoot is not the empty root but the manifest lists no assets');
+      merkleState = 'failed';
+    }
+  } else {
+    let bad = 0;
+    for (const a of manifestAssets) {
+      if (!a || typeof a !== 'object' || !merkleProofValid(a, a.merkleProof, manifest.message.assetsRoot)) {
+        bad++;
+        errors.push(`merkle proof failed for ${String(a && a.biocid).slice(0, 120)}`);
+      }
+    }
+    merkleState = bad ? 'failed' : 'verified';
+  }
+
+  // Narrative: bound to the signature by narrativeHash when the manifest carries the text.
+  let narrativeState = 'not provided by the manifest';
+  if (typeof manifest.narrative === 'string') {
+    if ('0x' + sha256(manifest.narrative).toString('hex') !== String(manifest.message.narrativeHash).toLowerCase()) {
+      errors.push('narrativeHash mismatch');
+      narrativeState = 'failed';
+    } else {
+      narrativeState = 'verified';
+    }
+  }
+
   // Signature
   let recovered = 'unknown';
   if (manifest.signature) {
     try {
       recovered = ethers.verifyTypedData(
-        manifest.domain,
+        EIP712_DOMAIN,
         EIP712_TYPES,
         manifest.message,
         manifest.signature
@@ -792,6 +893,13 @@ async function handle_bio_load_manifest(args: any): Promise<string> {
     trust:
       '"verified" means the EIP-712 signature matches manifest.owner and the skill/purpose hashes match. ' +
       'It does not by itself prove that owner is the legitimate owner of the dataset; treat the result of bio_resolve (BioRouter) as the authority on ownership and consent.',
+    checks: {
+      domain: 'pinned (never taken from the manifest)',
+      assetsMerkleProofs: merkleState,
+      narrativeHash: narrativeState,
+      consentExpiry: consentExp > 0 ? 'checked' : 'no expiry set',
+      skillsAndPurposeHashes: 'checked'
+    },
     caseId: manifest.message.caseId,
     owner: manifest.message.owner,
     recovered,
@@ -996,6 +1104,7 @@ async function handle_bio_pay_x402(args: any): Promise<string> {
 
 // ═══ WORKSPACE TOOL HANDLERS ═════════════════════════════════════════
 async function handle_workspace_open(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const { status, data } = await wsClient.open(String(args.case_id), args.init || {});
   if (status >= 400) return toolError(`workspace_open ${status}`, data);
@@ -1003,6 +1112,7 @@ async function handle_workspace_open(args: any): Promise<string> {
 }
 
 async function handle_workspace_read(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const { status, data } = await wsClient.read(
     String(args.case_id),
@@ -1014,6 +1124,7 @@ async function handle_workspace_read(args: any): Promise<string> {
 }
 
 async function handle_workspace_append(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const id = getIdentity();
   // agent_id + model are stamped by THIS server; the model cannot forge them.
@@ -1035,6 +1146,7 @@ async function handle_workspace_append(args: any): Promise<string> {
 }
 
 async function handle_workspace_case(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const { status, data } = await wsClient.updateCase(
     String(args.case_id),
@@ -1046,6 +1158,7 @@ async function handle_workspace_case(args: any): Promise<string> {
 }
 
 async function handle_workspace_lease(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.resource) return toolError('resource required');
   const id = getIdentity();
   const action = args.action === 'release' ? 'release' : 'claim';
@@ -1060,6 +1173,7 @@ async function handle_workspace_lease(args: any): Promise<string> {
 }
 
 async function handle_workspace_classify(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   if (!args.subject || !args.classification) return toolError('subject and classification required');
   const id = getIdentity();
@@ -1087,6 +1201,7 @@ async function handle_workspace_classify(args: any): Promise<string> {
 }
 
 async function handle_workspace_consensus(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const { status, data } = await wsClient.consensus(String(args.case_id));
   if (status >= 400) return toolError(`workspace_consensus ${status}`, data);
@@ -1094,6 +1209,7 @@ async function handle_workspace_consensus(args: any): Promise<string> {
 }
 
 async function handle_workspace_replay(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const { status, data } = await wsClient.replay(String(args.case_id));
   if (status >= 400) return toolError(`workspace_replay ${status}`, data);
@@ -1101,6 +1217,7 @@ async function handle_workspace_replay(args: any): Promise<string> {
 }
 
 async function handle_workspace_anchor(args: any): Promise<string> {
+  { const g = wsGate(args || {}); if (g) return g; }
   if (!args.case_id) return toolError('case_id required');
   const { status, data } = await wsClient.anchor(
     String(args.case_id),
@@ -1172,7 +1289,7 @@ async function remoteDispatch(endpoint: string, args: any): Promise<string> {
     const res = await axios.post(
       resolved.toString(),
       { ...args, ...(sig ? { user_signature: sig } : {}) },
-      { timeout: 60000, maxContentLength: MAX_REMOTE_RESPONSE_BYTES * 2, validateStatus: () => true }
+      { timeout: 60000, maxRedirects: 0, maxContentLength: MAX_REMOTE_RESPONSE_BYTES * 2, validateStatus: () => true }
     );
     if (res.status >= 400) return toolError(`remote ${res.status}`, res.data);
     const body = res.data;
@@ -1201,7 +1318,7 @@ async function handle_bio_invoke(args: any): Promise<string> {
 
 // ═══ MCP SERVER WIRING ═══════════════════════════════════════════════
 const server = new Server(
-  { name: 'mcp-bio-context', version: '0.3.0' },
+  { name: 'mcp-bio-context', version: '0.3.2' },
   { capabilities: { tools: {} } }
 );
 
@@ -1209,7 +1326,7 @@ const server = new Server(
 // full surface stays the default so existing clients are unaffected.
 const SLIM = process.env.BIOFS_MCP_SLIM === '1';
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: SLIM ? TOOLS.filter(t => SLIM_TOOL_NAMES.has(t.name)) : TOOLS
+  tools: (SLIM ? TOOLS.filter(t => SLIM_TOOL_NAMES.has(t.name)) : TOOLS).filter(t => WORKSPACE_ENABLED || !t.name.startsWith('workspace_'))
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async request => {

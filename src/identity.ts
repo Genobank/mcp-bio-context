@@ -57,6 +57,8 @@ export function signedPayloadString(turn: any): string {
 }
 
 function getSigner(agentId: string): ethers.Wallet | null {
+  // agentId becomes a file name under ~/.biofs/agents, so it must be a bare identifier.
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(agentId)) return null;
   const enabled = process.env.BIOFS_SIGN === '1' || !!process.env.BIOFS_AGENT_KEY;
   if (!enabled) return null;
   if (process.env.BIOFS_AGENT_KEY) {
@@ -64,7 +66,7 @@ function getSigner(agentId: string): ethers.Wallet | null {
   }
   try {
     const dir = path.join(os.homedir(), '.biofs', 'agents');
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const f = path.join(dir, `${agentId}.json`);
     if (fs.existsSync(f)) {
       const j = JSON.parse(fs.readFileSync(f, 'utf8'));

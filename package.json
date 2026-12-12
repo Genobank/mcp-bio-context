@@ -1,6 +1,6 @@
 {
   "name": "@genobank/mcp-bio-context",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "biofs MCP server: BioContext (.bionft) access + the shared intra-LLM case workspace (append-only, hash-chained) that lets two LLM clients co-work one biofile. For any MCP-aware client (Claude Code, Grok Build, local).",
   "type": "module",
   "bin": {
@@ -16,7 +16,7 @@
     "build": "tsc && node validate-tools.mjs",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "node --test dist/*.test.js",
+    "test": "node --test test/security.test.mjs",
     "validate": "node validate-tools.mjs"
   },
   "keywords": [
@@ -34,9 +34,9 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "axios": "^1.22.0",
-    "ethers": "^6.17.0"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "axios": "1.22.0",
+    "ethers": "6.17.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
@@ -54,7 +54,7 @@
     "email": "daniel@genobank.io"
   },
   "overrides": {
-    "ws": "^8.23.2",
-    "zod": "^4.6.7"
+    "ws": "8.23.2",
+    "zod": "4.6.7"
   }
 }

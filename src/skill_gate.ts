@@ -255,6 +255,11 @@ export function resolveSameOriginEndpoint(endpoint: string): URL | null {
   }
   if (resolved.protocol !== base.protocol) return null;
   if (resolved.host.toLowerCase() !== base.host.toLowerCase()) return null;
+  // Path scope: the origin check alone would let a poisoned catalog point this server (which
+  // forwards the user's signature) at any other app on the same host, so the endpoint must also
+  // sit under the biofs-node base path.
+  const basePath = base.pathname.replace(/\/+$/, '');
+  if (basePath && resolved.pathname !== basePath && !resolved.pathname.startsWith(basePath + '/')) return null;
   return resolved;
 }
 

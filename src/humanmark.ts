@@ -10,7 +10,13 @@ import { ethers } from 'ethers';
 export const SEQUENTIA_CHAIN_ID = 15132025;
 export const CONSENT_GRANT = '0xC1F0E978FF99263ade7dC81a7E6222BBd926c025';
 export const CLAUDE_AGENT = '0x2C6a5F4A5018A61Ae5961bDc9aFfDB1c4f616A69';
-export const OPERATOR_WALLET = '0x5f5a60EaEf242c0D51A21c703f520347b96Ed19a';
+// No operator wallet is baked in: an installer sets BIOFS_OPERATOR_WALLET if they want a default subject.
+export const OPERATOR_WALLET: string | null =
+  process.env.BIOFS_OPERATOR_WALLET && /^0x[a-fA-F0-9]{40}$/.test(process.env.BIOFS_OPERATOR_WALLET)
+    ? process.env.BIOFS_OPERATOR_WALLET
+    : null;
+// Explorer pages are derived from the configured API (default: the Sequentia TEST explorer).
+const EXPLORER_BASE = (process.env.SEQ_EXPLORER_API || 'https://explorer.sequentias-test.genobank.io/api').replace(/\/api\/?$/, '');
 export const EXPLORER_API =
   process.env.SEQ_EXPLORER_API || 'https://explorer.sequentias-test.genobank.io/api';
 export const SEQ_RPC =
@@ -169,7 +175,7 @@ async function readOnChain(contentCommitment?: string, grantId?: string) {
 async function fetchExplorerCredential(key: string): Promise<any | null> {
   try {
     const url = `${EXPLORER_API.replace(/\/$/, '')}/v2/credentials/${encodeURIComponent(key)}`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: 'error' });
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -261,8 +267,8 @@ export async function verifyHumanmark(args: {
     },
     onchain,
     explorer: contentCommitment
-      ? `https://explorer.sequentias-test.genobank.io/HumanMark/${contentCommitment}`
-      : 'https://explorer.sequentias-test.genobank.io/HumanMark',
+      ? `${EXPLORER_BASE}/HumanMark/${contentCommitment}`
+      : `${EXPLORER_BASE}/HumanMark`,
     bytes_returned: false,
   };
 }
@@ -284,7 +290,7 @@ export function prepareReadGrant(args: {
     never_signed_by_mcp: true,
     contract: CONSENT_GRANT,
     chainId: SEQUENTIA_CHAIN_ID,
-    explorer: `https://explorer.sequentias-test.genobank.io/address/${CONSENT_GRANT}`,
+    explorer: `${EXPLORER_BASE}/address/${CONSENT_GRANT}`,
     subject_wallet: OPERATOR_WALLET,
     grantee,
     agent: grantee,
@@ -299,7 +305,7 @@ export function prepareReadGrant(args: {
     },
     scopeRef,
     how_to_sign: [
-      'Open GenoVault at https://genobank.io/consent/biofile/ while connected as 0x5f5a60EaEf242c0D51A21c703f520347b96Ed19a.',
+      'Open GenoVault at https://genobank.io/consent/biofile/ while connected as the wallet that owns the biocid.',
       `Grant READ on the biocid to ${grantee} (Claude agent), or submit ConsentGrant.grant on Sequentia.`,
       'This MCP never holds a key and never broadcasts. After the grant is on chain, call bio_humanmark_verify and bio_resolve.',
     ],

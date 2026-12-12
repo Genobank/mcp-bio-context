@@ -1,62 +1,59 @@
 # Publish @genobank/mcp-bio-context to npm via Trusted Publishing (OIDC).
 #
-# No npm token exists in this repo or in GitHub secrets. npm verifies a
-# short-lived OIDC identity token minted by GitHub for THIS repository and THIS
-# workflow filename, matched against the trusted publisher configured on the
-# package (Genobank/mcp-bio-context + publish.yml). There is no secret to leak.
+# No npm token exists in this repo or in GitHub secrets. npm verifies a short-lived OIDC identity
+# token minted by GitHub for THIS repository and THIS workflow filename, matched against the trusted
+# publisher configured on the package (Genobank/mcp-bio-context + publish.yml).
 #
-# The workflow FILENAME is load-bearing: npm's trusted publisher is pinned to
-# `publish.yml`. Renaming this file breaks publishing until the npm config is
-# updated to match.
+# Hardening, in order of importance:
+#   1. The job that holds `id-token: write` never runs dependency lifecycle scripts (`npm ci --ignore-scripts`).
+#   2. Build and tests run in a separate job that has no publishing rights at all.
+#   3. The publish job runs in the `npm-publish` GitHub Environment, which requires a manual reviewer and
+#      is limited to `main` and `v*` tags, so a stray branch or a manual dispatch cannot publish.
+#   4. Every third-party action is pinned to a commit SHA, with checkout credentials not persisted.
+#   5. The tag must equal package.json's version, and `npm test` must pass before anything is published.
+#
+# The workflow FILENAME is load-bearing: npm's trusted publisher is pinned to `publish.yml`.
 
 name: publish
 
 on:
-  # Tag-driven release: push v0.3.1 and this runs.
+  # Tag-driven release: push v0.3.2 and this runs (the publish job still waits for approval).
   push:
     tags:
       - 'v*'
-  # Manual release from the Actions tab, so a publish never depends on tag hygiene.
+  # Manual run from the Actions tab. Defaults to a dry run.
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Pack and verify without publishing'
+        description: 'Build, test and pack without publishing'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
-  # REQUIRED for OIDC. Without this, GitHub mints no identity token and npm
-  # rejects the publish with a credentials error that looks like a permissions bug.
-  id-token: write
 
 jobs:
-  publish:
+  verify:
+    name: build and test (no publish rights)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
 
-      - name: Ensure npm supports OIDC trusted publishing
-        # Trusted publishing needs npm >= 11.5.1; the npm bundled with Node 20 is
-        # older. Pin to 11 (not latest/12.x, whose engines refuse Node 20).
-        run: |
-          npm install -g npm@11
-          echo "npm $(npm --version), node $(node --version)"
-          npm --version | awk -F. '($1>11)||($1==11&&($2>5||($2==5&&$3>=1))){ok=1} END{exit ok?0:1}' \
-            || { echo "npm too old for OIDC trusted publishing" >&2; exit 1; }
-
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies without running lifecycle scripts
+        run: npm ci --ignore-scripts
 
       - name: Build
-        # tsc + validate-tools.mjs, which fails the build if a tool registered in
-        # src is missing from dist (guards against a silently narrower server).
+        # tsc + validate-tools.mjs (fails if a tool registered in src is missing from dist).
         run: npm run build
+
+      - name: Test
+        run: npm test
 
       - name: Verify tag matches package.json version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -69,9 +66,46 @@ jobs:
       - name: Pack (dry run)
         run: npm pack --dry-run
 
+  publish:
+    name: publish to npm (needs approval)
+    needs: verify
+    if: ${{ (github.event_name == 'push' || inputs.dry_run == false) && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      contents: read
+      # REQUIRED for OIDC trusted publishing.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure npm supports OIDC trusted publishing (pinned)
+        # Trusted publishing needs npm >= 11.5.1; the npm bundled with Node 20 is older.
+        run: |
+          npm install -g npm@11.21.3
+          echo "npm $(npm --version), node $(node --version)"
+
+      - name: Install dependencies without running lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          [ "$TAG" = "$PKG" ] || { echo "tag/version mismatch" >&2; exit 1; }
+
       - name: Publish to npm
-        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
-        # No NODE_AUTH_TOKEN and no secrets. npm exchanges the OIDC token for
-        # short-lived publish credentials and attaches build provenance
-        # automatically. publishConfig.access is "public" in package.json.
+        # No NODE_AUTH_TOKEN and no secrets: npm exchanges the OIDC token for short-lived publish
+        # credentials and attaches build provenance.
         run: npm publish
