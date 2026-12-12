@@ -1,0 +1,57 @@
+{
+  "name": "@genobank/mcp-bio-context",
+  "version": "0.3.1",
+  "description": "biofs MCP server: BioContext (.bionft) access + the shared intra-LLM case workspace (append-only, hash-chained) that lets two LLM clients co-work one biofile. For any MCP-aware client (Claude Code, Grok Build, local).",
+  "type": "module",
+  "bin": {
+    "mcp-bio-context": "./dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "skills",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc && node validate-tools.mjs",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js",
+    "test": "node --test dist/*.test.js",
+    "validate": "node validate-tools.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "genobank",
+    "biorouter",
+    "bionft",
+    "web3",
+    "genomics"
+  ],
+  "author": "GenoBank.io",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "axios": "^1.7.0",
+    "ethers": "^6.13.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.5.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Genobank/mcp-bio-context.git"
+  },
+  "homepage": "https://genobank.io/consent/biofile/lending/mcp.html",
+  "bugs": {
+    "email": "daniel@genobank.io"
+  }
+}

@@ -1,0 +1,77 @@
+# Publish @genobank/mcp-bio-context to npm via Trusted Publishing (OIDC).
+#
+# No npm token exists in this repo or in GitHub secrets. npm verifies a
+# short-lived OIDC identity token minted by GitHub for THIS repository and THIS
+# workflow filename, matched against the trusted publisher configured on the
+# package (Genobank/mcp-bio-context + publish.yml). There is no secret to leak.
+#
+# The workflow FILENAME is load-bearing: npm's trusted publisher is pinned to
+# `publish.yml`. Renaming this file breaks publishing until the npm config is
+# updated to match.
+
+name: publish
+
+on:
+  # Tag-driven release: push v0.3.1 and this runs.
+  push:
+    tags:
+      - 'v*'
+  # Manual release from the Actions tab, so a publish never depends on tag hygiene.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Pack and verify without publishing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # REQUIRED for OIDC. Without this, GitHub mints no identity token and npm
+  # rejects the publish with a credentials error that looks like a permissions bug.
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure npm supports OIDC trusted publishing
+        # Trusted publishing needs npm >= 11.5.1; the npm bundled with Node 20 is
+        # older. Pin to 11 (not latest/12.x, whose engines refuse Node 20).
+        run: |
+          npm install -g npm@11
+          echo "npm $(npm --version), node $(node --version)"
+          npm --version | awk -F. '($1>11)||($1==11&&($2>5||($2==5&&$3>=1))){ok=1} END{exit ok?0:1}' \
+            || { echo "npm too old for OIDC trusted publishing" >&2; exit 1; }
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        # tsc + validate-tools.mjs, which fails the build if a tool registered in
+        # src is missing from dist (guards against a silently narrower server).
+        run: npm run build
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          echo "tag=$TAG package.json=$PKG"
+          [ "$TAG" = "$PKG" ] || { echo "tag/version mismatch" >&2; exit 1; }
+
+      - name: Pack (dry run)
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        # No NODE_AUTH_TOKEN and no secrets. npm exchanges the OIDC token for
+        # short-lived publish credentials and attaches build provenance
+        # automatically. publishConfig.access is "public" in package.json.
+        run: npm publish
