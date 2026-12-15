@@ -1,6 +1,6 @@
 {
   "name": "@genobank/mcp-bio-context",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "biofs MCP server: BioContext (.bionft) access + the shared intra-LLM case workspace (append-only, hash-chained) that lets two LLM clients co-work one biofile. For any MCP-aware client (Claude Code, Grok Build, local).",
   "type": "module",
   "bin": {
