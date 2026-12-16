@@ -35,6 +35,7 @@ import { fetchRemoteCatalog } from './catalog_client.js';
 import { verifyHumanmark, prepareReadGrant } from './humanmark.js';
 
 // ═══ CONFIG ══════════════════════════════════════════════════════════
+const PKG_VERSION: string = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const BIOROUTER_URL =
   process.env.BIOROUTER_URL || 'https://biorouter.genobank.app';
 const GENOCLAW_URL =
@@ -149,19 +150,28 @@ function hashStringArray(arr: string[]): string {
   return ethers.keccak256(ethers.toUtf8Bytes(JSON.stringify(sorted)));
 }
 
+// A string that names or opens a storage object (GCS, S3, R2, Azure Blob) is never shown to a model or a person:
+// the biocid is the only name for the bytes (biofs-node resolves it behind the consent gate).
+const STORAGE_SCHEME = /^(gs|s3|r2):\/\//i;
+const STORAGE_HOST_OR_SIG = new RegExp([
+  'storage\\.googleapis\\.com', 'storage\\.cloud\\.google\\.com', 'X-Goog-Signature',
+  '[a-z0-9.-]+\\.amazonaws\\.com', 'X-Amz-(Signature|Credential|Security-Token)',
+  '[a-z0-9.-]+\\.r2\\.cloudflarestorage\\.com', '[a-z0-9-]+\\.r2\\.dev',
+  '[a-z0-9-]+\\.blob\\.core\\.windows\\.net', '[?&]sig=[A-Za-z0-9%]{20,}'
+].join('|'), 'i');
+const isStorageString = (v: string) => STORAGE_SCHEME.test(v) || STORAGE_HOST_OR_SIG.test(v);
+
 function stripStoragePayload(obj: any): any {
   if (obj == null || typeof obj !== 'object') {
-    if (typeof obj === 'string' && (/^(gs|s3):\/\//i.test(obj) || /storage\.googleapis\.com|X-Goog-Signature/i.test(obj))) {
-      return undefined;
-    }
+    if (typeof obj === 'string' && isStorageString(obj)) return undefined;
     return obj;
   }
   if (Array.isArray(obj)) return obj.map(stripStoragePayload);
-  const banned = /^(gs_uri|gcs_path|gcs_bucket|output_gs_uri|dest_gs_uri|vcf_gs_uri|dtc_gs_uri|signed_url|presigned|presigned_url|storage_url|storage_uri|bucket|object_name|dest_bucket|dest_prefix|contentB64|content_b64)$/i;
+  const banned = /^(gs_uri|gcs_path|gcs_bucket|output_gs_uri|dest_gs_uri|vcf_gs_uri|dtc_gs_uri|signed_url|presigned|presigned_url|presigned_get|presigned_put|upload_url|storage_url|storage_uri|bucket|object_name|dest_bucket|dest_prefix|contentB64|content_b64|r2_(uri|key|bucket|path)|s3_(uri|key|bucket|path))$/i;
   const out: any = {};
   for (const [k, v] of Object.entries(obj)) {
     if (banned.test(k)) continue;
-    if (typeof v === 'string' && (/^(gs|s3):\/\//i.test(v) || /storage\.googleapis\.com|X-Goog-Signature/i.test(v))) continue;
+    if (typeof v === 'string' && isStorageString(v)) continue;
     const child = stripStoragePayload(v);
     if (child !== undefined) out[k] = child;
   }
@@ -292,12 +302,13 @@ function wsGate(args: any): string | null {
   return null;
 }
 
-async function biorouter(path: string, method: 'GET' | 'POST', body?: any) {
+async function biorouter(path: string, method: 'GET' | 'POST', body?: any, headers?: Record<string, string>) {
   try {
     const res = await axios({
       method,
       url: `${BIOROUTER_URL}${path}`,
       data: body,
+      headers,
       timeout: 30000,
       maxRedirects: 0,
       validateStatus: () => true // let us see 4xx bodies
@@ -1056,14 +1067,14 @@ async function handle_bio_run_skill(args: any): Promise<string> {
   for (let i = 0; i < 120; i++) {
     await new Promise(r => setTimeout(r, 5000));
     const { data: stat } = await biorouter(
-      `/api_bioos/job_status?user_signature=${encodeURIComponent(s.signature)}&job_id=${encodeURIComponent(String(jobId))}`,
-      'GET'
+      `/api_bioos/job_status?job_id=${encodeURIComponent(String(jobId))}`,
+      'GET', undefined, { 'x-user-signature': s.signature }
     );
     const st = stat.status_details?.data?.status;
     if (st === 'completed') {
       const { data: res } = await biorouter(
-        `/api_bioos/job_results?user_signature=${encodeURIComponent(s.signature)}&job_id=${encodeURIComponent(String(jobId))}`,
-        'GET'
+        `/api_bioos/job_results?job_id=${encodeURIComponent(String(jobId))}`,
+        'GET', undefined, { 'x-user-signature': s.signature }
       );
       return toolResult({
         skill,
@@ -1318,7 +1329,7 @@ async function handle_bio_invoke(args: any): Promise<string> {
 
 // ═══ MCP SERVER WIRING ═══════════════════════════════════════════════
 const server = new Server(
-  { name: 'mcp-bio-context', version: '0.3.2' },
+  { name: 'mcp-bio-context', version: PKG_VERSION },
   { capabilities: { tools: {} } }
 );
 

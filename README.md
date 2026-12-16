@@ -28,10 +28,10 @@ Add it to your MCP host with a pinned version:
 
 ```bash
 claude mcp add bio-context --env BIOROUTER_URL=https://biorouter.genobank.app \
-  -- npx -y @genobank/mcp-bio-context@0.3.2
+  -- npx -y @genobank/mcp-bio-context@0.3.4
 ```
 
-For Cursor (`~/.cursor/mcp.json`), Cline, and other hosts, use the same stdio entry: command `npx`, args `["-y", "@genobank/mcp-bio-context@0.3.2"]`, env `BIOROUTER_URL`. Requires Node.js 20 or newer.
+For Cursor (`~/.cursor/mcp.json`), Cline, and other hosts, use the same stdio entry: command `npx`, args `["-y", "@genobank/mcp-bio-context@0.3.4"]`, env `BIOROUTER_URL`. Requires Node.js 20 or newer.
 
 ## How the host AI uses it
 
